@@ -10,6 +10,7 @@ const path = require("path");
 const helmet = require("helmet");
 const morgan = require("morgan");
 const rateLimit = require("express-rate-limit");
+const jwt = require("jsonwebtoken");
 const { v4: uuidv4 } = require("uuid");
 
 const app = express();
@@ -20,7 +21,8 @@ const app = express();
 const PORT = process.env.PORT || 5000;
 const MONGO_URI = process.env.MONGO_URI;
 const AI_API_URL = process.env.AI_API_URL || "http://localhost:8000";
-const ADMIN_API_KEY = process.env.ADMIN_API_KEY || "admin-secret-key-123";
+const ADMIN_API_KEY = process.env.ADMIN_API_KEY;
+const JWT_SECRET = process.env.JWT_SECRET;
 const MAX_IMAGE_SIZE_MB = parseInt(process.env.MAX_IMAGE_SIZE_MB || "10", 10);
 const MAX_VIDEO_SIZE_MB = parseInt(process.env.MAX_VIDEO_SIZE_MB || "100", 10);
 
@@ -31,6 +33,16 @@ const ALLOWED_ORIGINS = process.env.ALLOWED_ORIGINS
 if (!MONGO_URI) {
     console.error("CRITICAL ERROR: MONGO_URI environment variable is missing.");
     console.error("Please configure MONGO_URI in your .env file or environment.");
+    process.exit(1);
+}
+
+if (!ADMIN_API_KEY) {
+    console.error("CRITICAL ERROR: ADMIN_API_KEY environment variable is missing.");
+    process.exit(1);
+}
+
+if (!JWT_SECRET) {
+    console.error("CRITICAL ERROR: JWT_SECRET environment variable is missing.");
     process.exit(1);
 }
 
@@ -50,7 +62,9 @@ app.use(
             if (!origin || ALLOWED_ORIGINS.includes(origin) || ALLOWED_ORIGINS.includes("*")) {
                 callback(null, true);
             } else {
-                callback(new Error(`Origin ${origin} not permitted by CORS policy`));
+                const error = new Error(`Origin ${origin} not permitted by CORS policy`);
+                error.status = 403;
+                callback(error);
             }
         },
         credentials: true,
@@ -186,29 +200,24 @@ const uploadVideo = multer({
 // 5. Authentication & Helper Utilities
 // ----------------------------------------------------
 const requireAdminAuth = (req, res, next) => {
-    const apiKey = req.headers["x-api-key"];
     const authHeader = req.headers.authorization;
     const token = authHeader && authHeader.startsWith("Bearer ") ? authHeader.slice(7) : null;
 
-    if (apiKey === ADMIN_API_KEY || token === ADMIN_API_KEY) {
-        return next();
+    if (token) {
+        try {
+            const payload = jwt.verify(token, JWT_SECRET);
+            if (payload.role === "admin") {
+                return next();
+            }
+        } catch {
+            // Invalid or expired tokens are rejected below.
+        }
     }
+
     return res.status(401).json({
-        error: "Unauthorized: Valid admin API key or bearer token required for this action.",
+        error: "Unauthorized: A valid admin bearer token is required for this action.",
     });
 };
-
-function haversineMeters(lat1, lon1, lat2, lon2) {
-    const R = 6371000;
-    const toRad = Math.PI / 180;
-    const dLat = (lat2 - lat1) * toRad;
-    const dLon = (lon2 - lon1) * toRad;
-    const a =
-        Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-        Math.cos(lat1 * toRad) * Math.cos(lat2 * toRad) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
-    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-    return R * c;
-}
 
 const safeDeleteFile = (filePath) => {
     if (!filePath) return;
@@ -248,7 +257,8 @@ app.post("/api/auth/login", (req, res) => {
     const { apiKey, password } = req.body || {};
     const key = apiKey || password;
     if (key === ADMIN_API_KEY) {
-        return res.json({ success: true, token: ADMIN_API_KEY, message: "Admin authenticated." });
+        const token = jwt.sign({ role: "admin" }, JWT_SECRET, { expiresIn: "8h" });
+        return res.json({ success: true, token, expiresIn: "8h", message: "Admin authenticated." });
     }
     return res.status(401).json({ success: false, error: "Invalid admin credentials." });
 });
@@ -285,15 +295,20 @@ app.post("/api/report", uploadImage.single("image"), async (req, res, next) => {
         const reportLat = data.lat !== null && data.lat !== undefined ? parseFloat(data.lat) : (req.body.lat ? parseFloat(req.body.lat) : null);
         const reportLng = data.lng !== null && data.lng !== undefined ? parseFloat(data.lng) : (req.body.lng ? parseFloat(req.body.lng) : null);
 
-        // Deduplication: Check if there is an existing non-repaired report within 15 meters
-        if (reportLat !== null && reportLng !== null) {
-            const nearbyCandidates = await Pothole.find({
+        // Deduplication: Check the nearest non-repaired report within 15 meters
+        if (Number.isFinite(reportLat) && Number.isFinite(reportLng)) {
+            const match = await Pothole.findOne({
                 status: { $ne: "Repaired" },
-                lat: { $exists: true, $ne: null },
-                lng: { $exists: true, $ne: null },
+                location: {
+                    $near: {
+                        $geometry: {
+                            type: "Point",
+                            coordinates: [reportLng, reportLat],
+                        },
+                        $maxDistance: 15,
+                    },
+                },
             });
-
-            const match = nearbyCandidates.find((c) => haversineMeters(reportLat, reportLng, c.lat, c.lng) <= 15);
             if (match) {
                 // Link/merge with existing report
                 match.reportCount = (match.reportCount || 1) + 1;
@@ -431,8 +446,16 @@ app.get("/api/potholes", async (req, res, next) => {
             filter.status = status;
         }
         if (severity && severity !== "All") {
-            // Case-insensitive regex match for severity (e.g. High / high)
-            filter.severity = new RegExp(`^${severity}$`, "i");
+            const allowedSeverities = {
+                low: ["low", "Low"],
+                medium: ["medium", "Medium"],
+                high: ["high", "High"],
+            };
+            const selectedSeverities = allowedSeverities[String(severity).toLowerCase()];
+            if (!selectedSeverities) {
+                return res.status(400).json({ error: "Invalid severity. Must be low, medium, or high." });
+            }
+            filter.severity = { $in: selectedSeverities };
         }
         if (mediaType && mediaType !== "All") {
             filter.mediaType = mediaType;
