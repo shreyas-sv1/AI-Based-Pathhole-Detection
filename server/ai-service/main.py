@@ -5,6 +5,8 @@ import logging
 import math
 import hmac
 import re
+import shutil
+import subprocess
 import time
 import threading
 import uuid
@@ -90,6 +92,8 @@ MAX_IMAGE_SIZE_BYTES = positive_int_env("MAX_IMAGE_SIZE_MB", 10) * 1024 * 1024
 MAX_VIDEO_SIZE_BYTES = positive_int_env("MAX_VIDEO_SIZE_MB", 100) * 1024 * 1024
 MAX_IMAGE_PIXELS = positive_int_env("MAX_IMAGE_PIXELS", 20000000)
 MODEL_LOCK = threading.Lock()
+# Ultralytics trackers are shared by the model instance; only one video may use them at a time.
+VIDEO_JOB_LOCK = threading.Lock()
 logger = logging.getLogger("pothole-ai")
 
 # Load heuristic configuration
@@ -220,13 +224,43 @@ def cleanup_old_videos(directory: str = UPLOAD_DIR, max_age_hours: int = CLEANUP
                 logger.exception("Could not remove expired video %s", fpath)
 
 
+def reencode_video_h264(video_path: str) -> bool:
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        logger.warning("ffmpeg was not found; keeping the MP4V video at %s", video_path)
+        return False
+
+    h264_path = f"{video_path}.h264.mp4"
+    try:
+        subprocess.run(
+            [
+                ffmpeg, "-y", "-i", video_path, "-an", "-c:v", "libx264",
+                "-preset", "fast", "-crf", "23", "-pix_fmt", "yuv420p",
+                "-movflags", "+faststart", h264_path,
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        os.replace(h264_path, video_path)
+        return True
+    except (OSError, subprocess.CalledProcessError) as error:
+        logger.warning("ffmpeg H.264 encoding failed; keeping the MP4V video: %s", error)
+        return False
+    finally:
+        if os.path.exists(h264_path):
+            try:
+                os.remove(h264_path)
+            except OSError:
+                logger.warning("Could not remove temporary H.264 output %s", h264_path)
+
+
 def severity_score(ratio: float, conf: float = 0.5, y_center: float = 0.5) -> float:
     """
     Return the configured 2D visual heuristic score; it is not a depth measurement.
     """
     heuristic_cfg = CONFIG.get("severity_heuristic", {})
     weights = heuristic_cfg.get("weights", {"area_ratio": 0.50, "confidence": 0.25, "proximity_y": 0.25})
-    thresholds = heuristic_cfg.get("score_thresholds", {"high": 0.45, "medium": 0.20})
 
     norm_area = min(1.0, max(0.0, ratio / 0.15))
     norm_conf = min(1.0, max(0.0, conf))
@@ -426,13 +460,30 @@ def detect_video(
     sample_interval: int = Form(SAMPLE_INTERVAL, ge=1),
     conf: float = Form(0.25, ge=0, le=1)
 ):
-    """Process video file, perform object tracking, annotate frames without flicker, and return unique counts."""
     if model is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="YOLO model is not loaded."
         )
+    if not VIDEO_JOB_LOCK.acquire(blocking=False):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="A video job is already running. Please retry after it completes.",
+        )
+    try:
+        return process_video_upload(file, lat, lng, sample_interval, conf)
+    finally:
+        VIDEO_JOB_LOCK.release()
 
+
+def process_video_upload(
+    file: UploadFile,
+    lat: Optional[float],
+    lng: Optional[float],
+    sample_interval: int,
+    conf: float,
+):
+    """Process video file, perform object tracking, annotate frames without flicker, and return unique counts."""
     # Validate video format
     ext = os.path.splitext(file.filename or "video.mp4")[1].lower()
     allowed_video_exts = {".mp4", ".avi", ".mov", ".mkv", ".webm"}
@@ -466,13 +517,11 @@ def detect_video(
     out_path = os.path.join(UPLOAD_DIR, out_filename)
     writer = None
     cap = None
-    model_lock_acquired = False
     tracking_reliable = True
 
     try:
-        MODEL_LOCK.acquire()
-        model_lock_acquired = True
-        tracking_reliable = reset_video_trackers()
+        with MODEL_LOCK:
+            tracking_reliable = reset_video_trackers()
         cap = cv2.VideoCapture(tmp_path)
         if not cap.isOpened():
             raise HTTPException(
@@ -525,13 +574,14 @@ def detect_video(
                 pil_img = Image.fromarray(img_rgb)
 
                 # Use YOLO tracking with persist=True
-                try:
-                    results = model.track(pil_img, persist=True, conf=conf, verbose=False)
-                    res = results[0] if results else None
-                except Exception:
-                    logger.exception("Video tracker failed; unique counts are unavailable")
-                    tracking_reliable = False
-                    res = model.predict(pil_img, conf=conf, verbose=False)[0]
+                with MODEL_LOCK:
+                    try:
+                        results = model.track(pil_img, persist=True, conf=conf, verbose=False)
+                        res = results[0] if results else None
+                    except Exception:
+                        logger.exception("Video tracker failed; unique counts are unavailable")
+                        tracking_reliable = False
+                        res = model.predict(pil_img, conf=conf, verbose=False)[0]
 
                 if res and res.boxes:
                     for b in res.boxes:
@@ -618,6 +668,8 @@ def detect_video(
                 detail="The video contains no decodable frames or could not be encoded.",
             )
 
+        reencode_video_h264(out_path)
+
         # Clean old videos periodically
         cleanup_old_videos()
 
@@ -646,8 +698,6 @@ def detect_video(
             detail="Video processing failed. Check service logs for details."
         )
     finally:
-        if model_lock_acquired:
-            MODEL_LOCK.release()
         if cap and cap.isOpened():
             cap.release()
         if os.path.exists(tmp_path):

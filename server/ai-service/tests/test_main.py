@@ -1,6 +1,8 @@
 import io
 import asyncio
 import os
+import subprocess
+import tempfile
 import uuid
 import unittest
 from unittest.mock import patch
@@ -101,6 +103,48 @@ class DetectionApiTests(unittest.TestCase):
         finally:
             if os.path.exists(file_path):
                 os.remove(file_path)
+
+    def test_video_h264_encoding_keeps_mp4v_when_ffmpeg_is_missing(self):
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as video_file:
+            video_file.write(b"mp4v video")
+            video_path = video_file.name
+        try:
+            with patch.object(main.shutil, "which", return_value=None):
+                with self.assertLogs("pothole-ai", level="WARNING"):
+                    self.assertFalse(main.reencode_video_h264(video_path))
+            with open(video_path, "rb") as video_file:
+                self.assertEqual(video_file.read(), b"mp4v video")
+        finally:
+            os.remove(video_path)
+
+    def test_video_h264_encoding_replaces_mp4v_output_when_ffmpeg_succeeds(self):
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as video_file:
+            video_file.write(b"mp4v video")
+            video_path = video_file.name
+
+        def fake_ffmpeg(command, **_kwargs):
+            with open(command[-1], "wb") as encoded_file:
+                encoded_file.write(b"h264 video")
+
+        try:
+            with patch.object(main.shutil, "which", return_value="ffmpeg"):
+                with patch.object(main.subprocess, "run", side_effect=fake_ffmpeg) as run:
+                    self.assertTrue(main.reencode_video_h264(video_path))
+            self.assertIn("libx264", run.call_args.args[0])
+            with open(video_path, "rb") as video_file:
+                self.assertEqual(video_file.read(), b"h264 video")
+        finally:
+            os.remove(video_path)
+
+    def test_video_job_guard_rejects_a_second_video(self):
+        main.VIDEO_JOB_LOCK.acquire()
+        try:
+            with self.assertRaises(HTTPException) as error:
+                main.detect_video(file=None)
+            self.assertEqual(error.exception.status_code, 429)
+            self.assertIn("already running", error.exception.detail)
+        finally:
+            main.VIDEO_JOB_LOCK.release()
 
     def test_safety_limits_reject_nonpositive_environment_values(self):
         with patch.dict("os.environ", {"MAX_VIDEO_SIZE_MB": "0"}):

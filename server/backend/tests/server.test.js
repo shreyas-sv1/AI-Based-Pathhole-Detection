@@ -9,9 +9,13 @@ const {
     app,
     buildReportFilter,
     calculatePriority,
+    imageFileFilter,
+    mergeImageReport,
     parseCoordinatePair,
     safeEqual,
+    videoFileFilter,
     validateStartupEnvironment,
+    videoCountFields,
 } = require("../server");
 
 let server;
@@ -58,11 +62,57 @@ function request(path, { method = "GET", body, token } = {}) {
     });
 }
 
+function filterFile(filter, file) {
+    let result;
+    filter(null, file, (error, accepted) => {
+        result = { error, accepted };
+    });
+    return result;
+}
+
 test("coordinate parsing preserves zero and rejects incomplete or out-of-range pairs", () => {
     assert.deepEqual(parseCoordinatePair("0", "0"), { lat: 0, lng: 0 });
     assert.equal(parseCoordinatePair(undefined, undefined), null);
     assert.throws(() => parseCoordinatePair("0", undefined), { status: 400 });
     assert.throws(() => parseCoordinatePair("91", "0"), { status: 400 });
+});
+
+test("image upload requires an allowed extension and MIME type", () => {
+    assert.deepEqual(filterFile(imageFileFilter, {
+        originalname: "road.png",
+        mimetype: "image/png",
+    }), { error: null, accepted: true });
+
+    const wrongExtension = filterFile(imageFileFilter, {
+        originalname: "road.exe",
+        mimetype: "image/png",
+    });
+    assert.match(wrongExtension.error.message, /extension and MIME type/);
+
+    const wrongMime = filterFile(imageFileFilter, {
+        originalname: "road.png",
+        mimetype: "text/plain",
+    });
+    assert.match(wrongMime.error.message, /extension and MIME type/);
+});
+
+test("video upload requires an allowed extension and MIME type", () => {
+    assert.deepEqual(filterFile(videoFileFilter, {
+        originalname: "road.mp4",
+        mimetype: "video/mp4",
+    }), { error: null, accepted: true });
+
+    const wrongExtension = filterFile(videoFileFilter, {
+        originalname: "road.exe",
+        mimetype: "video/mp4",
+    });
+    assert.match(wrongExtension.error.message, /extension and MIME type/);
+
+    const wrongMime = filterFile(videoFileFilter, {
+        originalname: "road.mp4",
+        mimetype: "text/plain",
+    });
+    assert.match(wrongMime.error.message, /extension and MIME type/);
 });
 
 test("production configuration requires distinct strong secrets and HTTPS origins", () => {
@@ -99,6 +149,54 @@ test("priority score exposes its factors and excludes repaired reports", () => {
     assert.deepEqual(Object.keys(active.components), ["severity", "confidence", "repeatReports", "age"]);
     assert.equal(calculatePriority({ status: "Repaired" }).active, false);
     assert.equal(calculatePriority({ status: "Repaired" }).score, null);
+});
+
+test("video count remains null when unique tracking is unavailable", () => {
+    assert.deepEqual(videoCountFields({
+        unique_potholes_count: 3,
+        total_detections: 12,
+    }), {
+        count: 3,
+        countReliable: true,
+    });
+    assert.deepEqual(videoCountFields({
+        unique_potholes_count: null,
+        total_detections: 12,
+    }), {
+        count: null,
+        countReliable: false,
+    });
+    assert.deepEqual(videoCountFields({
+        total_detections: 12,
+    }), {
+        count: null,
+        countReliable: false,
+    });
+});
+
+test("15 meter report merge keeps worst severity, highest confidence, and 50 detections", () => {
+    const match = {
+        reportCount: 2,
+        severity: "medium",
+        confidence: 0.6,
+        count: 3,
+        detections: Array.from({ length: 55 }, (_, index) => ({ id: index })),
+    };
+    const incoming = {
+        severity: "High",
+        confidence: 0.9,
+        count: 2,
+        detections: [{ id: "new-1" }, { id: "new-2" }],
+    };
+
+    const merged = mergeImageReport(match, incoming);
+
+    assert.equal(merged.reportCount, 3);
+    assert.equal(merged.severity, "High");
+    assert.equal(merged.confidence, 0.9);
+    assert.equal(merged.detections.length, 50);
+    assert.deepEqual(merged.detections[0], { id: 7 });
+    assert.deepEqual(merged.detections.slice(-2), [{ id: "new-1" }, { id: "new-2" }]);
 });
 
 test("date filters include the full end date and reject invalid ranges", () => {

@@ -7,7 +7,7 @@
     "start": "node server.js",
     "dev": "node --watch server.js",
     "build": "node --check server.js",
-    "test": "node --test tests/server.test.js"
+    "test": "node --test"
   },
   "engines": {
     "node": ">=20.19.0"

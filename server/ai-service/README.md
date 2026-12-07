@@ -35,6 +35,10 @@ Numeric limits and intervals must be positive integers; invalid values stop star
 
 In production, set `NODE_ENV=production`, use HTTPS for `AI_ALLOWED_ORIGINS`, and supply `AI_API_KEY`. Interactive `/docs` and `/redoc` endpoints are disabled, and inference/video-deletion routes reject requests without the backend bearer key. Keep `VIDEO_UPLOAD_DIR` persistent; annotated video URLs are public for dashboard playback.
 
+## Annotated video playback
+
+Install `ffmpeg` with `libx264` available on the service `PATH` to re-encode annotated videos as browser-compatible H.264. If ffmpeg is unavailable or encoding fails, the service logs a warning and keeps the MP4V output; browser playback may then be unsupported.
+
 ## Evaluation
 
 Run the API tests with the development dependencies installed:
@@ -51,6 +55,23 @@ python scripts/evaluate.py --model best.pt --data path\to\data.yaml --image-benc
 ```
 
 The script reports measured Ultralytics metrics, runtime details, and optional end-to-end image timing. It does not create labels, split datasets, or claim results before it is run. For environmental comparisons, pass `--condition NIGHT=path\to\night-data.yaml` once per condition; each YAML must also identify a held-out `test` split. Avoid evaluating on training/validation data and document dataset provenance.
+
+### Evaluation results
+
+| Metric | Result |
+| --- | --- |
+| mAP50 | TODO - fill after running scripts/evaluate.py on held-out test split |
+| mAP50-95 | TODO - fill after running scripts/evaluate.py on held-out test split |
+| Precision | TODO - fill after running scripts/evaluate.py on held-out test split |
+| Recall | TODO - fill after running scripts/evaluate.py on held-out test split |
+| Inference time per image | TODO - fill after running scripts/evaluate.py on held-out test split |
+
+### Licensing
+
+- Dataset name/source: TODO - identify the dataset used to train `best.pt`.
+- Dataset license: TODO - confirm the terms from the dataset provider before redistribution.
+- Ultralytics is licensed under AGPL-3.0; review its obligations before distributing or deploying this service.
+- Checkpoint provenance and license: TODO - verify the terms that apply to `best.pt`.
 
 ## Interpretation limits
 

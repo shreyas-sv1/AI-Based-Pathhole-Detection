@@ -67,7 +67,10 @@ function normalizePothole(pothole) {
     ? pothole.detections.map(normalizeDetection)
     : pothole.detections
   const status = pothole.status === 'Resolved' ? 'Repaired' : pothole.status
-  const detectionCount = pothole.uniqueCountReliable === false
+  const countReliable = pothole.countReliable
+    ?? pothole.uniqueCountReliable
+    ?? pothole.unique_count_reliable
+  const detectionCount = countReliable === false
     ? null
     : pothole.count ?? pothole.detectionCount ?? detections?.length ?? 0
   return { ...pothole, status, severity, detections, detectionCount }

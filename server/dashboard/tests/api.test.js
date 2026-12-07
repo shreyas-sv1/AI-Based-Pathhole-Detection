@@ -34,6 +34,17 @@ test('normalizes legacy status and does not invent a unique count for untracked 
   assert.equal(report.detectionCount, null)
 })
 
+test('normalizes an unreliable persisted video count to null', () => {
+  const report = normalizePothole({
+    mediaType: 'video',
+    count: null,
+    countReliable: false,
+    detections: [{ frame: 10, detections: [{ severity: 'high' }] }],
+  })
+
+  assert.equal(report.detectionCount, null)
+})
+
 test('normalizes video timeline severity and preserves explicit unavailable unique counts', () => {
   const result = normalizeVideoResult({
     max_severity: 'high',

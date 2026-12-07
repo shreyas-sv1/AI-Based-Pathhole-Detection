@@ -154,10 +154,12 @@ const uploadLimiter = rateLimit({
 
 // Static Asset Directories
 const UPLOADS_DIR = path.resolve(__dirname, process.env.UPLOADS_DIR || "uploads");
-const VIDEO_DIR = path.resolve(__dirname, process.env.VIDEO_UPLOAD_DIR || "../pothole-api/uploads_video");
+const VIDEO_DIR = path.resolve(__dirname, process.env.VIDEO_UPLOAD_DIR || "../ai-service/uploads_video");
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 if (fs.existsSync(VIDEO_DIR)) {
     app.use("/video-uploads", express.static(VIDEO_DIR));
+} else {
+    console.warn(`Video upload directory does not exist; static video serving is disabled: ${VIDEO_DIR}`);
 }
 app.use("/uploads", express.static(UPLOADS_DIR));
 
@@ -189,6 +191,7 @@ const potholeSchema = new mongoose.Schema({
     },
     confidence: { type: Number },
     count: { type: Number, default: 1 },
+    countReliable: { type: Boolean },
     reportCount: { type: Number, default: 1 },
     detections: { type: Array, default: [] },
     status: {
@@ -296,6 +299,37 @@ const calculatePriority = (report, now = Date.now()) => {
     return { active: true, score, components };
 };
 
+const videoCountFields = (data) => {
+    const count = data?.unique_potholes_count;
+    const countReliable = typeof count === "number" && Number.isFinite(count);
+    return {
+        count: countReliable ? count : null,
+        countReliable,
+    };
+};
+
+const severityRank = (severity) => {
+    const rank = { low: 1, medium: 2, high: 3 };
+    return rank[String(severity || "").toLowerCase()] || 0;
+};
+
+const mergeImageReport = (match, incoming) => {
+    match.reportCount = (match.reportCount || 1) + 1;
+    match.detections = [
+        ...(Array.isArray(match.detections) ? match.detections : []),
+        ...(Array.isArray(incoming.detections) ? incoming.detections : []),
+    ].slice(-50);
+    match.count = Math.max(match.count || 0, incoming.count || 0);
+
+    if (severityRank(incoming.severity) > severityRank(match.severity)) {
+        match.severity = incoming.severity;
+    }
+
+    const confidences = [match.confidence, incoming.confidence].filter(Number.isFinite);
+    match.confidence = confidences.length ? Math.max(...confidences) : null;
+    return match;
+};
+
 const withPriority = (report) => {
     const plain = typeof report.toObject === "function" ? report.toObject() : { ...report };
     return { ...plain, priority: calculatePriority(plain) };
@@ -317,10 +351,10 @@ const imageFileFilter = (req, file, cb) => {
     const allowedExts = [".jpg", ".jpeg", ".png", ".webp"];
     const ext = path.extname(file.originalname).toLowerCase();
 
-    if (allowedMimes.includes(file.mimetype) || allowedExts.includes(ext)) {
+    if (allowedMimes.includes(file.mimetype) && allowedExts.includes(ext)) {
         cb(null, true);
     } else {
-        cb(new Error("Invalid file type. Only JPG, PNG, and WEBP image files are allowed."));
+        cb(new Error("Invalid image upload. The extension and MIME type must both match a supported JPG, PNG, or WEBP image."));
     }
 };
 
@@ -329,10 +363,10 @@ const videoFileFilter = (req, file, cb) => {
     const allowedExts = [".mp4", ".mov", ".avi", ".webm", ".mkv"];
     const ext = path.extname(file.originalname).toLowerCase();
 
-    if (allowedMimes.includes(file.mimetype) || allowedExts.includes(ext)) {
+    if (allowedMimes.includes(file.mimetype) && allowedExts.includes(ext)) {
         cb(null, true);
     } else {
-        cb(new Error("Invalid file type. Only MP4, MOV, AVI, and WEBM video files are allowed."));
+        cb(new Error("Invalid video upload. The extension and MIME type must both match a supported MP4, MOV, AVI, WEBM, or MKV video."));
     }
 };
 
@@ -454,6 +488,9 @@ app.post("/api/report", uploadLimiter, uploadImage.single("image"), async (req, 
 
         const reportLat = data.lat !== null && data.lat !== undefined ? parseFloat(data.lat) : (coordinates?.lat ?? null);
         const reportLng = data.lng !== null && data.lng !== undefined ? parseFloat(data.lng) : (coordinates?.lng ?? null);
+        const topConfidence = data.detections && data.detections.length > 0
+            ? Math.max(...data.detections.map((d) => d.confidence || 0))
+            : null;
 
         // Deduplication: Check the nearest non-repaired report within 15 meters
         if (Number.isFinite(reportLat) && Number.isFinite(reportLng)) {
@@ -470,10 +507,12 @@ app.post("/api/report", uploadLimiter, uploadImage.single("image"), async (req, 
                 },
             });
             if (match) {
-                // Link/merge with existing report
-                match.reportCount = (match.reportCount || 1) + 1;
-                match.detections = [...(match.detections || []), ...(data.detections || [])];
-                match.count = Math.max(match.count || 0, data.count);
+                mergeImageReport(match, {
+                    count: data.count,
+                    severity: data.overall_severity || "low",
+                    confidence: topConfidence,
+                    detections: data.detections,
+                });
                 await match.save();
 
                 // Delete redundant image upload since it is merged
@@ -493,10 +532,6 @@ app.post("/api/report", uploadLimiter, uploadImage.single("image"), async (req, 
                 });
             }
         }
-
-        const topConfidence = data.detections && data.detections.length > 0
-            ? Math.max(...data.detections.map((d) => d.confidence || 0))
-            : null;
 
         const docData = {
             imageUrl: `/uploads/${req.file.filename}`,
@@ -574,7 +609,7 @@ app.post("/api/report-video", uploadLimiter, uploadVideo.single("video"), async 
             lng: videoLng,
             severity: data.max_severity || "low",
             confidence: null,
-            count: data.unique_potholes_count || data.total_detections || 0,
+            ...videoCountFields(data),
             reportCount: 1,
             detections: data.detections_timeline || [],
             mediaType: "video",
@@ -930,7 +965,11 @@ module.exports = {
     Pothole,
     buildReportFilter,
     calculatePriority,
+    imageFileFilter,
+    mergeImageReport,
     parseCoordinatePair,
     safeEqual,
+    videoFileFilter,
+    videoCountFields,
     validateStartupEnvironment,
 };
