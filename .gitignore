@@ -1,5 +1,13 @@
 node_modules/
 uploads/
+__pycache__/
+*.py[cod]
+*$py.class
+*.pt.temp
+.venv/
+venv/
+uploads_video/*
+!uploads_video/.gitkeep
 .env
 .env.*
 !.env.example
