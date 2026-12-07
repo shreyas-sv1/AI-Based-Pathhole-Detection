@@ -1,0 +1,23 @@
+{
+  "severity_heuristic": {
+    "description": "Camera-geometry heuristic combining normalized bounding box area, detection confidence, and vertical center position in the frame (lower in frame indicates proximity to the vehicle camera). NOTE: This is an analytical estimation heuristic, not a calibrated physical depth measurement.",
+    "weights": {
+      "area_ratio": 0.50,
+      "confidence": 0.25,
+      "proximity_y": 0.25
+    },
+    "score_thresholds": {
+      "high": 0.45,
+      "medium": 0.20
+    },
+    "legacy_fallback_ratios": {
+      "high": 0.08,
+      "medium": 0.02
+    }
+  },
+  "video": {
+    "sample_interval": 5,
+    "cleanup_hours": 24
+  }
+}
+
