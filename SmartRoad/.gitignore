@@ -1,0 +1,5 @@
+.local-mongo/
+.venv/
+__pycache__/
+*.pyc
+.env
