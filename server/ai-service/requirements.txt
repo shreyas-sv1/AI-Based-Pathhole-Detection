@@ -1,0 +1,6 @@
+fastapi==0.165.2
+opencv-python==4.14.0.94
+Pillow==13.0.0
+python-multipart==0.0.34
+ultralytics==8.4.211
+uvicorn==0.55.0
